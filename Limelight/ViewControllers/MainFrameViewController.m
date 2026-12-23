@@ -49,6 +49,11 @@
     UIAlertController* _pairAlert;
     LoadingFrameViewController* _loadingFrame;
     UIScrollView* hostScrollView;
+#if TARGET_OS_TV
+    UILabel* _tvRunningHint;
+    UIImageView* _tvBackdropView;
+    UIColor* _tvBackdropAccent;
+#endif
     FrontViewPosition currentPosition;
     NSArray* _sortedAppList;
     NSCache* _boxArtCache;
@@ -156,11 +161,107 @@ static NSMutableSet* hostList;
     navigationBar.scrollEdgeAppearance = appearance;
     navigationBar.compactScrollEdgeAppearance = appearance;
 #else
-    // tvOS doesn't support UINavigationBarAppearance
-    navigationBar.barTintColor = [UIColor colorWithRed:0.122 green:0.129 blue:0.141 alpha:1.0];
-    navigationBar.titleTextAttributes = @{ NSForegroundColorAttributeName: [UIColor whiteColor] };
+    // tvOS doesn't support UINavigationBarAppearance. Keep the bar transparent
+    // so the backdrop shows through as one continuous surface.
+    [navigationBar setBackgroundImage:[[UIImage alloc] init] forBarMetrics:UIBarMetricsDefault];
+    navigationBar.shadowImage = [[UIImage alloc] init];
+    navigationBar.translucent = YES;
+    navigationBar.titleTextAttributes = @{
+        NSForegroundColorAttributeName: [UIColor whiteColor],
+        NSFontAttributeName: [UIFont systemFontOfSize:52 weight:UIFontWeightBold],
+    };
 #endif
 }
+
+#if TARGET_OS_TV
+// A dark backdrop with two soft colour glows. The glows follow the focused
+// app's icon colour on the app grid, and are indigo and teal everywhere else.
+- (UIImage*)tvBackdropImageWithAccent:(UIColor*)accent {
+    UIColor* primary;
+    UIColor* secondary;
+    if (accent == nil) {
+        primary = [UIColor colorWithRed:0.24 green:0.22 blue:0.62 alpha:0.55];
+        secondary = [UIColor colorWithRed:0.05 green:0.42 blue:0.50 alpha:0.32];
+    }
+    else {
+        CGFloat hue = 0, saturation = 0, brightness = 0, alpha = 0;
+        [accent getHue:&hue saturation:&saturation brightness:&brightness alpha:&alpha];
+        primary = [UIColor colorWithHue:hue saturation:saturation brightness:brightness alpha:0.60];
+        secondary = [UIColor colorWithHue:fmod(hue + 0.08, 1.0) saturation:saturation brightness:brightness * 0.8 alpha:0.30];
+    }
+
+    CGSize size = CGSizeMake(480, 270);
+    UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat preferredFormat];
+    format.scale = 1;
+    format.opaque = YES;
+    UIGraphicsImageRenderer* renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
+        CGContextRef ctx = context.CGContext;
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+
+        [[UIColor colorWithRed:0.027 green:0.031 blue:0.055 alpha:1.0] setFill];
+        CGContextFillRect(ctx, CGRectMake(0, 0, size.width, size.height));
+
+        void (^glow)(UIColor*, CGPoint, CGFloat) = ^(UIColor* color, CGPoint center, CGFloat radius) {
+            NSArray* colors = @[(id)color.CGColor, (id)[color colorWithAlphaComponent:0.0].CGColor];
+            CGGradientRef gradient = CGGradientCreateWithColors(space, (__bridge CFArrayRef)colors, NULL);
+            CGContextDrawRadialGradient(ctx, gradient, center, 0, center, radius, 0);
+            CGGradientRelease(gradient);
+        };
+        glow(primary, CGPointMake(size.width * 0.12, 0), size.width * 0.62);
+        glow(secondary, CGPointMake(size.width * 0.95, size.height * 1.05), size.width * 0.55);
+
+        CGColorSpaceRelease(space);
+    }];
+}
+
+- (void)installTvBackdrop {
+    UIView* container = self.navigationController.view;
+    _tvBackdropView = [[UIImageView alloc] initWithImage:[self tvBackdropImageWithAccent:nil]];
+    _tvBackdropView.frame = container.bounds;
+    _tvBackdropView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _tvBackdropView.contentMode = UIViewContentModeScaleToFill;
+    [container insertSubview:_tvBackdropView atIndex:0];
+    container.backgroundColor = [UIColor blackColor];
+
+    self.collectionView.backgroundColor = [UIColor clearColor];
+    self.collectionView.backgroundView = nil;
+    self.view.backgroundColor = [UIColor clearColor];
+}
+
+- (void)setTvBackdropAccent:(UIColor*)accent {
+    if (_tvBackdropView == nil || (accent == _tvBackdropAccent) || [accent isEqual:_tvBackdropAccent]) {
+        return;
+    }
+    _tvBackdropAccent = accent;
+    UIImage* image = [self tvBackdropImageWithAccent:accent];
+    [UIView transitionWithView:_tvBackdropView
+                      duration:0.45
+                       options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                    animations:^{
+        self->_tvBackdropView.image = image;
+    } completion:nil];
+}
+
+// Matches the backdrop to whichever app tile has focus
+- (void)updateTvBackdropForFocusedApp {
+    if (_selectedHost == nil) {
+        [self setTvBackdropAccent:nil];
+        return;
+    }
+    for (UICollectionViewCell* cell in self.collectionView.visibleCells) {
+        if (!cell.focused) {
+            continue;
+        }
+        for (UIView* view in cell.contentView.subviews) {
+            if ([view isKindOfClass:[UIAppView class]]) {
+                [self setTvBackdropAccent:[(UIAppView*)view tvAccentColor]];
+                return;
+            }
+        }
+    }
+}
+#endif
 
 - (CGRect)hostScrollViewFrame {
     // With a translucent navigation bar, the collection view extends full-screen
@@ -172,13 +273,27 @@ static NSMutableSet* hostList;
 
 - (void)updateTitle {
     if (_selectedHost != nil) {
-        self.title = _selectedHost.name;
+        NSString* name = _selectedHost.name ?: @"";
+#if TARGET_OS_TV
+        if ([name.lowercaseString hasSuffix:@".local"]) {
+            name = [name substringToIndex:name.length - 6];
+        }
+#endif
+        self.title = name;
     }
     else if ([hostList count] == 0) {
+#if TARGET_OS_TV
+        self.title = @"Looking for computers\u2026";
+#else
         self.title = @"Searching for PCs on your network...";
+#endif
     }
     else {
+#if TARGET_OS_TV
+        self.title = @"Computers";
+#else
         self.title = @"Select Host";
+#endif
     }
 }
 
@@ -773,6 +888,126 @@ static NSMutableSet* hostList;
     }
 }
 
+// Quits the app running on the host. If "app" is a different app, it is started afterwards.
+- (void)quitRunningApp:(TemporaryApp *)currentApp thenStart:(TemporaryApp *)app {
+    Log(LOG_I, @"Quitting application: %@", currentApp.name);
+    [self showLoadingFrame: ^{
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            HttpManager* hMan = [[HttpManager alloc] initWithHost:app.host];
+            HttpResponse* quitResponse = [[HttpResponse alloc] init];
+            HttpRequest* quitRequest = [HttpRequest requestForResponse: quitResponse withUrlRequest:[hMan newQuitAppRequest]];
+            
+            // Exempt this host from discovery while handling the quit operation
+            [self->_discMan pauseDiscoveryForHost:app.host];
+            [hMan executeRequestSynchronously:quitRequest];
+            if (quitResponse.statusCode == 200) {
+                ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
+                [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]
+                                                                    fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
+                if (![serverInfoResp isStatusOk] || [[serverInfoResp getStringTag:@"state"] hasSuffix:@"_SERVER_BUSY"]) {
+                    // On newer GFE versions, the quit request succeeds even though the app doesn't
+                    // really quit if another client tries to kill your app. We'll patch the response
+                    // to look like the old error in that case, so the UI behaves.
+                    quitResponse.statusCode = 599;
+                }
+                else if ([serverInfoResp isStatusOk]) {
+                    // Update the host object with this info
+                    [serverInfoResp populateHost:app.host];
+                }
+            }
+            [self->_discMan resumeDiscoveryForHost:app.host];
+
+            // If it fails, display an error and stop the current operation
+            if (quitResponse.statusCode != 200) {
+                UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Quitting App Failed"
+                                                            message:@"Failed to quit app. If this app was started by "
+                         "another device, you'll need to quit from that device."
+                                                     preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self updateAppsForHost:app.host];
+                    [self hideLoadingFrame: ^{
+                        [[self activeViewController] presentViewController:alert animated:YES completion:nil];
+                    }];
+                });
+            }
+            else {
+                app.host.currentGame = @"0";
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    // If it succeeds and we're to start streaming, segue to the stream
+                    if (![app.id isEqualToString:currentApp.id]) {
+                        [self prepareToStreamApp:app];
+                        [self hideLoadingFrame: ^{
+                            [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+                        }];
+                    }
+                    else {
+                        // Otherwise, just hide the loading icon
+                        [self hideLoadingFrame:nil];
+                    }
+                });
+            }
+        });
+    }];
+}
+
+#if TARGET_OS_TV
+// Play/Pause on the app grid closes whatever is running on the host.
+- (void)handleTvPlayPause:(UITapGestureRecognizer *)recognizer {
+    if (_selectedHost == nil || self.presentedViewController != nil || self.navigationController.topViewController != self) {
+        return;
+    }
+    TemporaryApp* currentApp = [self findRunningApp:_selectedHost];
+    if (currentApp == nil) {
+        return;
+    }
+
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Close %@?", currentApp.name]
+                                                                   message:@"This quits the app on the computer."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertAction* closeAction = [UIAlertAction actionWithTitle:@"Close App" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
+        [self quitRunningApp:currentApp thenStart:currentApp];
+    }];
+    [alert addAction:closeAction];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    alert.preferredAction = closeAction;
+    [[self activeViewController] presentViewController:alert animated:YES completion:nil];
+}
+
+// Shows how to close the running app, only while something is running.
+- (void)updateTvRunningHint {
+    TemporaryApp* currentApp = _selectedHost != nil ? [self findRunningApp:_selectedHost] : nil;
+    if (_tvRunningHint == nil) {
+        _tvRunningHint = [[UILabel alloc] init];
+        _tvRunningHint.font = [UIFont systemFontOfSize:28 weight:UIFontWeightMedium];
+        _tvRunningHint.textColor = [UIColor colorWithWhite:1.0 alpha:0.6];
+        _tvRunningHint.textAlignment = NSTextAlignmentCenter;
+        _tvRunningHint.alpha = 0;
+        [self.navigationController.view addSubview:_tvRunningHint];
+    }
+    CGRect bounds = self.navigationController.view.bounds;
+    _tvRunningHint.frame = CGRectMake(0, bounds.size.height - 120, bounds.size.width, 40);
+    if (currentApp != nil) {
+        NSMutableAttributedString* hint = [[NSMutableAttributedString alloc] init];
+        NSTextAttachment* glyph = [[NSTextAttachment alloc] init];
+        UIImageSymbolConfiguration* config = [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightSemibold];
+        glyph.image = [[UIImage systemImageNamed:@"playpause.fill" withConfiguration:config] imageWithTintColor:[UIColor colorWithWhite:1.0 alpha:0.6]];
+        [hint appendAttributedString:[NSAttributedString attributedStringWithAttachment:glyph]];
+        [hint appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"   Close %@", currentApp.name]]];
+        _tvRunningHint.attributedText = hint;
+    }
+    // Never draw over the stream or other pushed screens
+    BOOL visible = (currentApp != nil) && self.navigationController.topViewController == self;
+    if ((_tvRunningHint.alpha > 0.5) != visible) {
+        [UIView animateWithDuration:0.25 animations:^{
+            self->_tvRunningHint.alpha = visible ? 1.0 : 0.0;
+        }];
+    }
+    [self updateTvBackdropForFocusedApp];
+    [self performSelector:@selector(updateTvRunningHint) withObject:nil afterDelay:1.0];
+}
+#endif
+
 - (void)appLongClicked:(TemporaryApp *)app view:(UIView *)view {
     Log(LOG_D, @"Long clicked app: %@", app.name);
     
@@ -825,65 +1060,7 @@ static NSMutableSet* hostList;
     if (currentApp != nil) {
         [alertController addAction:[UIAlertAction actionWithTitle:
                                     [app.id isEqualToString:currentApp.id] ? @"Quit App" : @"Quit Running App and Start" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action){
-                                        Log(LOG_I, @"Quitting application: %@", currentApp.name);
-                                        [self showLoadingFrame: ^{
-                                            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                                                HttpManager* hMan = [[HttpManager alloc] initWithHost:app.host];
-                                                HttpResponse* quitResponse = [[HttpResponse alloc] init];
-                                                HttpRequest* quitRequest = [HttpRequest requestForResponse: quitResponse withUrlRequest:[hMan newQuitAppRequest]];
-                                                
-                                                // Exempt this host from discovery while handling the quit operation
-                                                [self->_discMan pauseDiscoveryForHost:app.host];
-                                                [hMan executeRequestSynchronously:quitRequest];
-                                                if (quitResponse.statusCode == 200) {
-                                                    ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
-                                                    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]
-                                                                                                        fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
-                                                    if (![serverInfoResp isStatusOk] || [[serverInfoResp getStringTag:@"state"] hasSuffix:@"_SERVER_BUSY"]) {
-                                                        // On newer GFE versions, the quit request succeeds even though the app doesn't
-                                                        // really quit if another client tries to kill your app. We'll patch the response
-                                                        // to look like the old error in that case, so the UI behaves.
-                                                        quitResponse.statusCode = 599;
-                                                    }
-                                                    else if ([serverInfoResp isStatusOk]) {
-                                                        // Update the host object with this info
-                                                        [serverInfoResp populateHost:app.host];
-                                                    }
-                                                }
-                                                [self->_discMan resumeDiscoveryForHost:app.host];
-
-                                                // If it fails, display an error and stop the current operation
-                                                if (quitResponse.statusCode != 200) {
-                                                    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Quitting App Failed"
-                                                                                                message:@"Failed to quit app. If this app was started by "
-                                                             "another device, you'll need to quit from that device."
-                                                                                         preferredStyle:UIAlertControllerStyleAlert];
-                                                    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-                                                    dispatch_async(dispatch_get_main_queue(), ^{
-                                                        [self updateAppsForHost:app.host];
-                                                        [self hideLoadingFrame: ^{
-                                                            [[self activeViewController] presentViewController:alert animated:YES completion:nil];
-                                                        }];
-                                                    });
-                                                }
-                                                else {
-                                                    app.host.currentGame = @"0";
-                                                    dispatch_async(dispatch_get_main_queue(), ^{
-                                                        // If it succeeds and we're to start streaming, segue to the stream
-                                                        if (![app.id isEqualToString:currentApp.id]) {
-                                                            [self prepareToStreamApp:app];
-                                                            [self hideLoadingFrame: ^{
-                                                                [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
-                                                            }];
-                                                        }
-                                                        else {
-                                                            // Otherwise, just hide the loading icon
-                                                            [self hideLoadingFrame:nil];
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                        }];
+                                        [self quitRunningApp:currentApp thenStart:app];
                                         
                                     }]];
     }
@@ -1034,6 +1211,31 @@ static NSMutableSet* hostList;
 }
 #endif
 
+#if TARGET_OS_TV
+- (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)collectionViewLayout sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
+    // Square icon plus a name line underneath
+    return CGSizeMake(280, 350);
+}
+
+- (void)collectionView:(UICollectionView *)collectionView didUpdateFocusInContext:(UICollectionViewFocusUpdateContext *)context withAnimationCoordinator:(UIFocusAnimationCoordinator *)coordinator {
+    UICollectionViewCell* previous = context.previouslyFocusedIndexPath != nil ? [collectionView cellForItemAtIndexPath:context.previouslyFocusedIndexPath] : nil;
+    UICollectionViewCell* next = context.nextFocusedIndexPath != nil ? [collectionView cellForItemAtIndexPath:context.nextFocusedIndexPath] : nil;
+    [coordinator addCoordinatedAnimations:^{
+        for (UIView* view in previous.contentView.subviews) {
+            if ([view isKindOfClass:[UIAppView class]]) {
+                [(UIAppView*)view setTvFocused:NO];
+            }
+        }
+        for (UIView* view in next.contentView.subviews) {
+            if ([view isKindOfClass:[UIAppView class]]) {
+                [(UIAppView*)view setTvFocused:YES];
+                [self setTvBackdropAccent:[(UIAppView*)view tvAccentColor]];
+            }
+        }
+    } completion:nil];
+}
+#endif
+
 - (void)viewDidLoad
 {
     [super viewDidLoad];
@@ -1073,6 +1275,8 @@ static NSMutableSet* hostList;
     // navigation bar color instead of leaving a black band above the bar.
     self.navigationController.view.backgroundColor = [UIColor colorWithRed:0.122 green:0.129 blue:0.141 alpha:1.0];
 #else
+    [self installTvBackdrop];
+
     // The settings button will direct the user into the Settings app on tvOS
     [_settingsButton setTarget:self];
     [_settingsButton setAction:@selector(openTvSettings:)];
@@ -1084,6 +1288,11 @@ static NSMutableSet* hostList;
     _menuRecognizer = [[UITapGestureRecognizer alloc] init];
     [_menuRecognizer addTarget:self action: @selector(showHostSelectionView)];
     _menuRecognizer.allowedPressTypes = [[NSArray alloc] initWithObjects:[NSNumber numberWithLong:UIPressTypeMenu], nil];
+
+    UITapGestureRecognizer* playPauseRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTvPlayPause:)];
+    playPauseRecognizer.allowedPressTypes = @[@(UIPressTypePlayPause)];
+    [self.collectionView addGestureRecognizer:playPauseRecognizer];
+    [self updateTvRunningHint];
 #endif
     
     _loadingFrame = [self.storyboard instantiateViewControllerWithIdentifier:@"loadingFrame"];
@@ -1385,7 +1594,7 @@ static NSMutableSet* hostList;
 
 - (CGFloat)hostPaddingForAddView:(UIComputerView *)addComp {
 #if TARGET_OS_TV
-    return 100.0;
+    return 56.0;
 #else
     return addComp.frame.size.width / 2.0;
 #endif

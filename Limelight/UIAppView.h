@@ -24,5 +24,10 @@
 
 - (id) initWithApp:(TemporaryApp*)app cache:(NSCache*)cache andCallback:(id<AppCallback>)callback;
 - (void) updateAppImage;
+#if TARGET_OS_TV
+- (void) setTvFocused:(BOOL)focused;
+// The dominant colour of this app's icon, or nil if it has no clear colour
+- (UIColor*) tvAccentColor;
+#endif
 
 @end
